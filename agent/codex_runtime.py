@@ -25,6 +25,48 @@ from typing import Any, Dict, List
 logger = logging.getLogger(__name__)
 
 
+def _codex_response_from_stream_recovery(
+    agent,
+    *,
+    collected_output_items: list,
+    has_tool_calls: bool,
+    error: BaseException,
+):
+    """Build a minimal Responses object from events already seen.
+
+    The ChatGPT Codex backend can stream a valid answer and then send a final
+    response frame whose ``output`` is null. openai-python 2.24.0 tries to
+    iterate that null output while parsing the terminal frame, raising
+    ``TypeError("'NoneType' object is not iterable")`` after Hermes has already
+    received all useful stream events.
+    """
+    output = list(collected_output_items)
+    if not output and agent._codex_streamed_text_parts and not has_tool_calls:
+        assembled = "".join(agent._codex_streamed_text_parts)
+        output = [SimpleNamespace(
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[SimpleNamespace(type="output_text", text=assembled)],
+        )]
+    if not output:
+        raise error
+
+    logger.warning(
+        "Codex Responses SDK parse failed after stream events; recovered "
+        "%d output item(s) from streamed events. %s error=%s",
+        len(output),
+        agent._client_log_context(),
+        error,
+    )
+    return SimpleNamespace(
+        output=output,
+        usage=None,
+        status="completed",
+        model=getattr(agent, "model", None),
+    )
+
+
 def run_codex_app_server_turn(
     agent,
     *,
@@ -281,6 +323,15 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 exc,
             )
             return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
+        except TypeError as exc:
+            if "'NoneType' object is not iterable" in str(exc):
+                return _codex_response_from_stream_recovery(
+                    agent,
+                    collected_output_items=collected_output_items,
+                    has_tool_calls=has_tool_calls,
+                    error=exc,
+                )
+            raise
         except RuntimeError as exc:
             err_text = str(exc)
             missing_completed = "response.completed" in err_text
